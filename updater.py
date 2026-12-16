@@ -1,4 +1,5 @@
 """Opt-in GitHub release updates. Never install data or arbitrary ZIP paths."""
+from contextlib import closing
 import datetime, hashlib, json, os, re, shutil, sqlite3, stat, threading, urllib.parse, urllib.request, zipfile
 from pathlib import Path
 
@@ -64,11 +65,13 @@ CHANGELOG={
  '0.2.0':['Introduce supervised GitHub release installation, application backups and startup recovery.']
 }
 DEFAULT_REPOSITORY='bh02411-design/forage'
+UNDO_STORAGE_FEATURE='separate_undo_v1'
+UNDO_STORAGE_MARKER='undo-history-v1.enabled'
 
 def workspace_version(data):
     path=Path(data)/'forage.sqlite3'
     if not path.exists():return 1
-    with sqlite3.connect(path) as con:
+    with closing(sqlite3.connect(path)) as con:
         if not con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='workspace'").fetchone():return 1
         row=con.execute('SELECT payload FROM workspace WHERE id=1').fetchone()
     value=json.loads(row[0]).get('version') if row else 1
@@ -82,10 +85,17 @@ def check_compatibility(metadata,data):
     if not isinstance(supported,list) or not supported or any(type(v) is not int or v<1 for v in supported):raise ValueError('This release does not declare a supported workspace format.')
     if workspace_version(data) not in supported:raise ValueError('This release is incompatible with your current workspace. No application files or deck data were changed.')
 
+    if (Path(data)/UNDO_STORAGE_MARKER).is_file():
+        features=metadata.get('workspace_features',[])
+        if (not isinstance(features,list) or
+            any(not isinstance(feature,str) for feature in features) or
+            UNDO_STORAGE_FEATURE not in features):
+            raise ValueError('This release does not support separate Undo history. No application files or deck data were changed.')
+
 def snapshot_workspace(data,folder):
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
     if (Path(data)/'forage.sqlite3').exists():
-        with sqlite3.connect(Path(data)/'forage.sqlite3') as source,sqlite3.connect(folder/'workspace.sqlite3') as dest:source.backup(dest)
+        with closing(sqlite3.connect(Path(data)/'forage.sqlite3')) as source,closing(sqlite3.connect(folder/'workspace.sqlite3')) as dest:source.backup(dest)
 
 def release_details(root,repo,release):
     tag=release['tag_name'];remote=version(tag);local=version(current_version(root))
@@ -234,6 +244,19 @@ def recover(root,data):
     """Restore interrupted installations before launching a server."""
     tx=read_json(Path(data)/'updates'/'transaction.json')
     if tx and tx.get('status') in ['installing','rolling_back']:rollback(root,data,allow_interrupted=True)
+
+def preflight_pending(data):
+    with UPDATE_LOCK:
+        folder=Path(data)/'updates'
+        pending=read_json(folder/'pending.json')
+        if not pending:raise ValueError('No staged update.')
+        archive=folder/'pending.zip'
+        if hashlib.sha256(archive.read_bytes()).hexdigest()!=pending['sha256']:
+            raise ValueError('Staged update changed since verification.')
+        verify_package(archive,pending['version'])
+        with zipfile.ZipFile(archive) as z:
+            check_compatibility(json.loads(z.read('version.json')),data)
+
 
 def preflight_rollback(data):
     data=Path(data);tx=read_json(data/'updates'/'transaction.json')

@@ -9,6 +9,91 @@ from seed import initial_state
 from core import plan_collection_change
 import updater
 import launcher
+class _UndoStore:
+    REF = "_forage_undo_ref"
+    LABELS = ("id", "type", "summary")
+
+    def ensure_schema(self, con):
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS deck_undo_snapshots ("
+            "deck_id TEXT NOT NULL, ref TEXT NOT NULL, payload TEXT NOT NULL, "
+            "PRIMARY KEY(deck_id,ref)) WITHOUT ROWID"
+        )
+
+    def _each_deck(self, state):
+        yield from state["decks"]
+        for item in state.get("deleted_decks", []):
+            yield item["deck"]
+
+    def _map_history(self, state, fn):
+        def deck_copy(deck):
+            return {**deck, "history": [fn(deck["id"], row) for row in deck.get("history", [])]}
+        result = {**state, "decks": [deck_copy(d) for d in state["decks"]]}
+        if "deleted_decks" in state:
+            result["deleted_decks"] = [
+                {**item, "deck": deck_copy(item["deck"])} for item in state["deleted_decks"]
+            ]
+        return result
+
+    def _labels(self, entry):
+        return {k: entry[k] for k in self.LABELS if k in entry}
+
+    def labels_only(self, state):
+        return self._map_history(state, lambda _deck, entry: self._labels(entry))
+
+    def resolve(self, con, deck_id, entry):
+        ref = entry.get(self.REF)
+        if ref is None:
+            return entry
+        row = con.execute(
+            "SELECT payload FROM deck_undo_snapshots WHERE deck_id=? AND ref=?",
+            (deck_id, ref),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Undo snapshot unavailable. No changes were made.")
+        return json.loads(row[0])
+
+    def expanded(self, con, state):
+        return self._map_history(state, lambda deck, entry: self.resolve(con, deck, entry))
+
+    def validate_portable(self, state):
+        for deck in self._each_deck(state):
+            for entry in deck.get("history", []):
+                if not isinstance(entry, dict) or self.REF in entry:
+                    raise ValueError("Backup must contain complete undo records.")
+
+    def persist(self, con, state, *, inline=False):
+        """Store the workspace and new undo records atomically in the caller's transaction."""
+        if inline:
+            packed = self.expanded(con, state)
+        else:
+            def lift(deck_id, entry):
+                if self.REF in entry:
+                    return entry
+                payload = json.dumps(entry, sort_keys=True, separators=(",", ":"))
+                ref = hashlib.sha256(payload.encode("ascii")).hexdigest()
+                con.execute(
+                    "INSERT OR IGNORE INTO deck_undo_snapshots VALUES (?, ?, ?)",
+                    (deck_id, ref, payload),
+                )
+                return {**self._labels(entry), self.REF: ref}
+            packed = self._map_history(state, lift)
+        con.execute("INSERT OR REPLACE INTO workspace VALUES (1,?)", (json.dumps(packed),))
+
+    def repack(self, con, *, inline=False):
+        """Offline format transition; does not alter timestamps, card data, or other tables."""
+        row = con.execute("SELECT payload FROM workspace WHERE id=1").fetchone()
+        if row is None:
+            raise ValueError("No saved Forage workspace.")
+        before = json.loads(row[0])
+        self.persist(con, before, inline=inline)
+        after = con.execute("SELECT length(payload) FROM workspace WHERE id=1").fetchone()[0]
+        return len(row[0]), after
+
+undo_store = _UndoStore()
+
+def compact_undo_enabled():
+    return (DATA/updater.UNDO_STORAGE_MARKER).is_file()
 from advisor import normalize_cut_response, cut_request, check_cuts, cut_reply, FACT_FIELDS, ABILITIES, intents, catalog, commander_colors, evidence, GUIDANCE, check_recommendations, wants_draw_advice, preference_suggestion, card_facts, mana_value_filter, search_prompt
 SEARCH_FIELDS=['english_name','oracle_id','colors','keywords','set','rarity','layout','search_metadata_version']
 ROOT=Path(__file__).resolve().parent
@@ -130,9 +215,10 @@ def db():
         con.execute('CREATE TABLE IF NOT EXISTS cache (name TEXT PRIMARY KEY, payload TEXT NOT NULL)')
         con.execute('CREATE TABLE IF NOT EXISTS deck_versions (id TEXT PRIMARY KEY, deck_id TEXT NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL, snapshot TEXT NOT NULL)')
         con.execute('CREATE INDEX IF NOT EXISTS idx_deck_versions_deck ON deck_versions(deck_id, created_at)')
+        undo_store.ensure_schema(con)
         yield con
 
-def read_state():
+def read_state(*, include_undo=True):
     with db() as c:
         row=c.execute('SELECT payload FROM workspace WHERE id=1').fetchone()
         if row:
@@ -144,13 +230,13 @@ def read_state():
                     c.execute('INSERT OR IGNORE INTO deck_versions VALUES (?,?,?,?,?)',
                         (version['id'],deck['id'],version['name'],version['created_at'],json.dumps(version['snapshot'])))
                     migrated=True
-            if migrated:c.execute('UPDATE workspace SET payload=? WHERE id=1',(json.dumps(state),))
-            return state
+            if migrated:undo_store.persist(c,state,inline=not compact_undo_enabled())
+            return undo_store.expanded(c,state) if include_undo else state
         state=initial_state(); c.execute('INSERT INTO workspace VALUES (1,?)',(json.dumps(state),)); return state
 
 def write_state(state):
     state['updated']=datetime.datetime.now(datetime.timezone.utc).isoformat()
-    with db() as c: c.execute('INSERT OR REPLACE INTO workspace VALUES (1,?)',(json.dumps(state),))
+    with db() as c: undo_store.persist(c,state,inline=not compact_undo_enabled())
 
 def deck_of(state,ident):
     deck=next((d for d in state['decks'] if d['id']==ident),None)
@@ -201,8 +287,8 @@ def delete_deck_version(deck,version_id):
         if cursor.rowcount!=1:raise ValueError('Saved version not found.')
 
 def workspace_backup(state):
-    exported=copy.deepcopy(state)
     with db() as c:
+        exported=copy.deepcopy(undo_store.expanded(c,state))
         for deck in exported['decks']+[e['deck'] for e in exported.get('deleted_decks',[])]:
             rows=c.execute('SELECT id,name,created_at,snapshot FROM deck_versions WHERE deck_id=? ORDER BY created_at,id',(deck['id'],)).fetchall()
             if rows:deck['saved_versions']=[{'id':ident,'name':name,'created_at':created,'snapshot':json.loads(snapshot)} for ident,name,created,snapshot in rows]
@@ -210,6 +296,7 @@ def workspace_backup(state):
 
 def restore_workspace_backup(incoming):
     # The workspace and snapshots are swapped atomically in one SQLite transaction.
+    undo_store.validate_portable(incoming)
     new_state=copy.deepcopy(incoming)
     snapshots=[]
     for deck in new_state['decks']+[e['deck'] for e in new_state.get('deleted_decks',[])]:
@@ -219,7 +306,7 @@ def restore_workspace_backup(incoming):
     with db() as c:
         c.execute('DELETE FROM deck_versions')
         c.executemany('INSERT INTO deck_versions VALUES (?,?,?,?,?)',snapshots)
-        c.execute('INSERT OR REPLACE INTO workspace VALUES (1,?)',(json.dumps(new_state),))
+        undo_store.persist(c,new_state,inline=not compact_undo_enabled())
     return new_state
 
 def delete_deck(state,ident,confirmed_name):
@@ -728,7 +815,7 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/mcp-state':
             # Local-only, read-only snapshot for the ChatGPT bridge. Never return
             # the browser mutation token, chat, history, memories or settings.
-            with LOCK: state=read_state()
+            with LOCK: state=read_state(include_undo=False)
             fields=('name','qty','zone','group','mv','mana_cost','type_line',
                     'oracle_text','color_identity','roles','land','mdfc',
                     'protected','legalities','meta_source')
@@ -742,23 +829,23 @@ class Handler(BaseHTTPRequestHandler):
                          for d in state.get('decks',[])],
                 'collection':[public_card(c) for c in state.get('collection',[])]}})
         if path=='/api/state':
-            with LOCK: state=read_state()
+            with LOCK: state=read_state(include_undo=False)
             duplicates={deck['id']:duplicate_violations(deck) for deck in state['decks']}
-            state.pop('transient',None); return self.send_json({'state':state,'token':TOKEN,'duplicate_violations':duplicates})
+            state.pop('transient',None); return self.send_json({'state':undo_store.labels_only(state) if compact_undo_enabled() else state,'token':TOKEN,'duplicate_violations':duplicates})
         if path=='/api/deck-versions':
             try:
                 query=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 with LOCK:
-                    state=read_state()
+                    state=read_state(include_undo=False)
                     deck=deck_of(state,query.get('deck',[''])[0])
                     return self.send_json({'versions':list_deck_versions(deck['id'])})
             except (ValueError,TypeError) as exc:return self.send_json({'error':str(exc)},400)
         if path=='/api/backup':
-            with LOCK: state=workspace_backup(read_state())
+            with LOCK: state=workspace_backup(read_state(include_undo=False))
             return self.send_json(state)
         if path=='/api/models':
             try:
-                base,_=lm_config(read_state()); result=request_json(base+'/models',timeout=8)
+                base,_=lm_config(read_state(include_undo=False)); result=request_json(base+'/models',timeout=8)
                 return self.send_json({'models':result.get('data',[])})
             except Exception as e: return self.send_json({'error':str(e)},400)
         if path=='/api/lookup':
@@ -845,6 +932,7 @@ class Handler(BaseHTTPRequestHandler):
                     info=updater.status(ROOT,DATA)
                     if not info.get('pending') or info['pending']['version']!=expected:
                         raise ValueError('No approved update of that version is staged.')
+                    updater.preflight_pending(DATA)
                     with REQUEST_LOCK:
                         if ACTIVE_WRITES!=1:
                             raise ValueError('Another request is active. Retry after it finishes.')
@@ -867,6 +955,7 @@ class Handler(BaseHTTPRequestHandler):
                     if os.environ.get('FORAGE_LAUNCHER')!='1':raise ValueError('Close Forage and start it with Start-Forage.bat or launcher.py to enable update and restart.')
                     info=updater.status(ROOT,DATA)
                     if action=='restart' and not info['pending']:raise ValueError('Download and verify an update first.')
+                    if action=='restart':updater.preflight_pending(DATA)
                     if action=='rollback' and not info['rollback_available']:raise ValueError('No application rollback is available.')
                     if action=='rollback':
                         if os.environ.get('FORAGE_VERSION_SWITCH')!='1':raise ValueError('Close Forage and reopen Start-Forage.bat once to enable compatibility-checked rollback.')
@@ -881,7 +970,7 @@ class Handler(BaseHTTPRequestHandler):
             # Network operations do not hold the workspace lock.
             if path=='/api/drop': return self.send_json({'card':resolve_drop(payload)})
             if path=='/api/vision':
-                state=read_state(); base,model=lm_config(state)
+                state=read_state(include_undo=False); base,model=lm_config(state)
                 if not model: raise ValueError('Select a vision-capable model in Settings first.')
                 img=payload.get('image','')
                 if not re.match(r'^data:image/(png|jpeg|webp);base64,[A-Za-z0-9+/=\r\n]+$',img): raise ValueError('Use PNG, JPEG or WebP.')
@@ -890,16 +979,16 @@ class Handler(BaseHTTPRequestHandler):
                 if name=='UNKNOWN' or len(name)>150: raise ValueError('Image identification was uncertain. Enter the name manually.')
                 return self.send_json({'card':lookup(name),'needs_confirmation':True})
             if path=='/api/collection-search':
-                state=read_state();return self.send_json(collection_search(state,deck_of(state,payload.get('deck',state['active'])),str(payload.get('query',''))))
+                state=read_state(include_undo=False);return self.send_json(collection_search(state,deck_of(state,payload.get('deck',state['active'])),str(payload.get('query',''))))
             if path=='/api/collection-enrich':
-                state=read_state(); names=payload.get('names',[])
+                state=read_state(include_undo=False); names=payload.get('names',[])
                 if not isinstance(names,list) or not 1<=len(names)<=75:raise ValueError('Resolve between 1 and 75 cards per batch.')
                 owned={key(c['name']) for c in state['collection']}
                 if any(not isinstance(n,str) or key(n) not in owned for n in names):raise ValueError('Only imported collection cards can be resolved.')
                 result=scry('/cards/collection',{'identifiers':[{'name':n} for n in names]})
                 resolved=[card_data(r) for r in result.get('data',[])]
                 with LOCK:
-                    state=read_state()
+                    state=read_state(include_undo=False)
                     for card in resolved:
                         with db() as con:con.execute('INSERT OR REPLACE INTO cache VALUES (?,?)',(key(card['name']),json.dumps(card)))
                         for c in state['collection']:
@@ -911,10 +1000,10 @@ class Handler(BaseHTTPRequestHandler):
                 text=str(payload.get('message','')).strip()[:8000]
                 if not text: raise ValueError('Enter a message first.')
                 with LOCK:
-                    state=read_state(); deck=deck_of(state,payload['deck']); snapshot=copy.deepcopy(deck)
+                    state=read_state(include_undo=False); deck=deck_of(state,payload['deck']); snapshot=copy.deepcopy(deck)
                 if text.lower().strip(' .!') in ['apply category changes','apply these category changes','apply the category changes','apply workspace changes','apply these changes']:
                     with LOCK:
-                        state=read_state();deck=deck_of(state,payload['deck'])
+                        state=read_state(include_undo=False);deck=deck_of(state,payload['deck'])
                         pending=[p for p in deck.get('category_plans',[]) if p['status']=='pending']
                         if len(pending)!=1:raise ValueError('Use the Apply button on the intended category plan; there is not exactly one pending plan.')
                         plan=pending[0];apply_workspace_plan(deck,plan['changes'],plan.get('workspace_changes',[]),plan['id']);plan['status']='accepted'
@@ -922,7 +1011,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({'ok':True})
                 result=ai_chat(state,snapshot,text,payload.get('image'))
                 with LOCK:
-                    state=read_state(); deck=deck_of(state,payload['deck'])
+                    state=read_state(include_undo=False); deck=deck_of(state,payload['deck'])
                     deck['chat'].append({'id':uid(),'role':'user','text':text})
                     suggestions=[{'id':uid(),'text':str(m['text'])[:1000],'scope':'global' if m.get('scope')=='global' else 'deck'} for m in result.get('memory_suggestions',[])[:4] if isinstance(m,dict) and m.get('text')]
                     assistant={'id':uid(),'role':'assistant','text':result['reply'],'memory_suggestions':suggestions,'context_trace':result.get('_context_trace'),'recommendations':visual_recommendations(state,deck,result)}
@@ -947,7 +1036,7 @@ class Handler(BaseHTTPRequestHandler):
                 requested_zone=payload.get('zone','maybe')
                 if requested_zone not in ['main','maybe']:raise ValueError('Choose Mainboard or Considering.')
                 if payload.get('resolve') is True:
-                    snapshot=read_state();target=deck_of(snapshot,payload.get('deck',snapshot['active']))
+                    snapshot=read_state(include_undo=False);target=deck_of(snapshot,payload.get('deck',snapshot['active']))
                     category_resolved,category_fetch_failed=category_metadata(snapshot,target,requested_zone)
             mcp_swap_card=None
             if path=='/api/mcp-deck-swap':
@@ -962,10 +1051,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError('Card resolution did not match the requested name.')
             resolved=None
             if path=='/api/proposal' and payload.get('action')=='accept':
-                state=read_state(); deck=deck_of(state,payload['deck']); p=next(p for p in deck['proposals'] if p['id']==payload['id'])
+                state=read_state(include_undo=False); deck=deck_of(state,payload['deck']); p=next(p for p in deck['proposals'] if p['id']==payload['id'])
                 resolved=lookup(p['add'])
             with LOCK:
-                state=read_state()
+                state=read_state(include_undo=False)
                 if path in ('/api/collection-change', '/api/mcp-collection-change'):
                     if path == '/api/mcp-collection-change' and not mcp_ok:
                         return self.send_json({'error':'Private MCP authorization required.'},403)
@@ -1033,7 +1122,7 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         if destination.exists():destination.unlink()
                         raise
-                    verified=deck_of(read_state(),deck['id'])
+                    verified=deck_of(read_state(include_undo=False),deck['id'])
                     if not any(c['zone']=='main' and key(c['name'])==key(add) for c in verified['cards']):
                         raise ValueError('Deck verification failed after saving.')
                     return self.send_json({'ok':True,'status':'applied','saved':True,
@@ -1204,7 +1293,8 @@ class Handler(BaseHTTPRequestHandler):
                     else:raise ValueError('Unknown proposal action.')
                 elif path=='/api/undo':
                     if not deck['history']:raise ValueError('No deck change to undo.')
-                    h=deck['history'].pop();deck['cards']=h['before']
+                    with db() as c:h=undo_store.resolve(c,deck['id'],deck['history'][-1])
+                    deck['cards']=h['before'];deck['history'].pop()
                     if 'before_categories' in h:
                         if h['before_categories'] is None:deck.pop('categories',None)
                         else:deck['categories']=h['before_categories']
@@ -1279,7 +1369,7 @@ def validate_backup(state):
 
 def main():
     parser=argparse.ArgumentParser(); parser.add_argument('--port',type=int,default=8765);parser.add_argument('--open',action='store_true'); args=parser.parse_args()
-    read_state()
+    read_state(include_undo=False)
     try:server=ThreadingHTTPServer(('127.0.0.1',args.port),Handler)
     except OSError:print('Port in use. Close the other Forage window or run with --port 8766.');return
     url='http://127.0.0.1:'+str(args.port)

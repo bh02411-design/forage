@@ -1,1 +1,10 @@
-{"version": "0.2.50", "update_format": 1, "workspace_versions": [1]}
+{
+  "version": "0.2.50",
+  "update_format": 1,
+  "workspace_versions": [
+    1
+  ],
+  "workspace_features": [
+    "separate_undo_v1"
+  ]
+}
