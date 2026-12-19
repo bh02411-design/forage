@@ -12,6 +12,7 @@ MAX_PACKAGE=20*1024*1024
 
 # Release notes stay in an existing updater file so older installers accept the package.
 CHANGELOG={
+ '0.2.52':['Add private ChatGPT deck-deletion preview and confirmed apply tools.','Keep deleted decks recoverable from Manage decks, preserve collection counts, and create a local backup before saving.','Refresh the separately deployed MCP bridge after updating Forage.'],
  '0.2.51':['Keep large Undo snapshots separate from ordinary workspace reads and writes when enabled.','Preserve complete Undo history in native backups and restores.','Check release compatibility before updating workspaces that use separate Undo history.'],
  '0.2.50':['Refresh the dark theme with a warmer evergreen palette and stronger contrast.','Increase type sizes across decks, collections, and dialogs, and improve control wrapping on narrow screens.'],
  '0.2.49':['Add individual cards, adjust owned copies, and remove collection entries.','Append imports to existing inventory with a preview and a SQLite backup before saving.','Add private MCP collection preview and apply tools with explicit approval and stale-state checks. Refresh separately deployed copies of the MCP bridge to discover the new tools.'],

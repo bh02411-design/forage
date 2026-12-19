@@ -106,9 +106,10 @@ TOKEN=secrets.token_urlsafe(32)
 MCP_TOKEN=secrets.token_urlsafe(32)
 MCP_TOKEN_PATHS=frozenset(('/api/mcp-updates','/api/mcp-deck-swap',
                            '/api/mcp-collection-import','/api/mcp-collection-change',
-                           '/api/save-deck-version'))
+                           '/api/save-deck-version','/api/mcp-deck-delete'))
 LOCK=threading.RLock(); API_LOCK=threading.Lock(); LAST_CALL=0
 COLLECTION_PREVIEW_KEY=secrets.token_bytes(32)
+DECK_DELETE_PREVIEW_KEY=secrets.token_bytes(32)
 
 
 def collection_change(state, payload):
@@ -317,6 +318,48 @@ def delete_deck(state,ident,confirmed_name):
     state['decks'].remove(deck)
     if not state['decks']:state['decks'].append(initial_state()['decks'][0])
     if state['active']==ident:state['active']=state['decks'][min(position,len(state['decks'])-1)]['id']
+
+def mcp_deck_delete(state, payload):
+    # Called under the workspace lock; never fall back to the active deck.
+    action, ident = payload.get('action'), payload.get('deck_id')
+    if action not in ('preview', 'apply'):
+        raise ValueError('Expected preview or apply.')
+    if not isinstance(ident, str) or not ident.strip():
+        raise ValueError('An explicit deck ID is required.')
+    deck = deck_of(state, ident)
+    data = json.dumps([state.get('updated'), deck], sort_keys=True,
+                      separators=(',', ':')).encode()
+    preview_token = hmac.new(DECK_DELETE_PREVIEW_KEY, data, hashlib.sha256).hexdigest()
+    summary = {'ok': True, 'status': 'preview', 'saved': False,
+               'deck_id': ident, 'deck_name': deck['name'], 'preview_token': preview_token,
+               'recovery': 'Manage decks > Deleted decks > Restore',
+               'creates_empty_deck': len(state['decks']) == 1}
+    if action == 'preview':
+        return summary
+    name, expected = payload.get('confirmed_name'), payload.get('expected_preview_token')
+    if payload.get('confirm') is not True or name != deck['name']:
+        raise ValueError('Explicit approval and the exact deck name are required.')
+    if not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected) or not hmac.compare_digest(expected, preview_token):
+        raise ValueError('Deck or workspace changed. Preview again.')
+    backups = DATA / 'mcp-backups'
+    backups.mkdir(parents=True, exist_ok=True)
+    destination = backups / ('before-deck-delete-' + secrets.token_hex(12) + '.sqlite3')
+    try:
+        with db() as source, closing(sqlite3.connect(destination)) as target:
+            source.backup(target)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    delete_deck(state, ident, name)
+    write_state(state)
+    saved = read_state(include_undo=False)
+    if (any(d['id'] == ident for d in saved['decks']) or
+            not any(e['deck'] == deck for e in saved.get('deleted_decks', [])) or
+            saved['decks'] != state['decks'] or saved['collection'] != state['collection']):
+        raise ValueError('Deck deletion verification failed. The backup was retained.')
+    return {**summary, 'status': 'applied', 'saved': True,
+            'verified': True, 'backup_created': True}
+
 
 def restore_deck(state,ident):
     entry=next((e for e in state.get('deleted_decks',[]) if e['deck']['id']==ident),None)
@@ -1059,6 +1102,10 @@ class Handler(BaseHTTPRequestHandler):
                     if path == '/api/mcp-collection-change' and not mcp_ok:
                         return self.send_json({'error':'Private MCP authorization required.'},403)
                     return self.send_json(collection_change(state, payload))
+                if path=='/api/mcp-deck-delete':
+                    if not mcp_ok:
+                        return self.send_json({'error':'Private MCP authorization required.'},403)
+                    return self.send_json(mcp_deck_delete(state, payload))
                 deck=deck_of(state,payload.get('deck',state['active']))
                 if path=='/api/mcp-deck-swap':
                     # Private bridge only: explicit one-for-one edit, never a bulk deck rewrite.

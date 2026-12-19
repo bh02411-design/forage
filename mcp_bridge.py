@@ -280,6 +280,27 @@ def apply_deck_swap(args, state):
                            "expected_deck_sha": expected, "confirm": True})
 
 
+def preview_deck_delete(args, state):
+    deck = args.get('deck_id')
+    if not isinstance(deck, str) or not deck.strip():
+        raise ValueError('An explicit deck ID is required. Use list_decks first.')
+    return local_mutation('/api/mcp-deck-delete', {'action': 'preview', 'deck_id': deck})
+
+
+def apply_deck_delete(args, state):
+    if args.get('confirm') is not True:
+        raise ValueError('Explicit user approval of the deletion preview is required.')
+    deck, name = args.get('deck_id'), args.get('confirmed_name')
+    expected = args.get('expected_preview_token')
+    if not isinstance(deck, str) or not deck.strip() or not isinstance(name, str) or not name.strip():
+        raise ValueError('Use the exact deck ID and name from the preview.')
+    if not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected):
+        raise ValueError('Use the exact token from a fresh preview.')
+    return local_mutation('/api/mcp-deck-delete', {
+        'action': 'apply', 'deck_id': deck, 'confirmed_name': name,
+        'expected_preview_token': expected, 'confirm': True})
+
+
 def check_updates(args, state):
     """Read remote release state without installing anything."""
     return local_mutation("/api/mcp-updates", {"action": "check"})
@@ -455,11 +476,25 @@ TOOLS.extend([
      }, "required": ["operation", "expected_collection_sha", "expected_change_sha", "confirm"],
          "additionalProperties": False}},
 ])
+TOOLS.extend([
+    {'name': 'preview_deck_delete',
+     'description': 'Read-only preview of moving one specific deck to Forage’s recoverable Deleted Decks list. Show the exact deck name and obtain explicit user approval before applying.',
+     'inputSchema': {'type': 'object', 'properties': {'deck_id': {'type': 'string'}},
+                     'required': ['deck_id'], 'additionalProperties': False}},
+    {'name': 'apply_deck_delete',
+     'description': 'WRITE: Move only the previously previewed deck to Deleted Decks. Requires explicit approval, exact preview ID, name and token. Backs up the workspace. Does not remove owned cards. Restore via Manage decks.',
+     'inputSchema': {'type': 'object', 'properties': {
+         'deck_id': {'type': 'string'}, 'confirmed_name': {'type': 'string'},
+         'expected_preview_token': {'type': 'string'},
+         'confirm': {'type': 'boolean', 'description': 'True only after the user approved deletion of this exact previewed deck.'}},
+         'required': ['deck_id', 'confirmed_name', 'expected_preview_token', 'confirm'],
+         'additionalProperties': False}},
+])
 for item in TOOLS:
     item["annotations"] = {"readOnlyHint": item["name"] not in (
         "apply_collection_import", "apply_collection_change", "create_deck_version", "apply_deck_swap",
-        "install_update", "restart_forage"),
-        "destructiveHint": item["name"] in ("apply_collection_import", "apply_collection_change"),
+        "install_update", "restart_forage", "apply_deck_delete"),
+        "destructiveHint": item["name"] in ("apply_collection_import", "apply_collection_change", "apply_deck_delete"),
         "openWorldHint": False}
 
 HANDLERS = {
@@ -470,6 +505,8 @@ HANDLERS = {
     "propose_swap": propose_swap,
     "preview_deck_swap": preview_deck_swap,
     "apply_deck_swap": apply_deck_swap,
+    "preview_deck_delete": preview_deck_delete,
+    "apply_deck_delete": apply_deck_delete,
     "check_updates": check_updates,
     "update_status": update_status,
     "install_update": install_update,
