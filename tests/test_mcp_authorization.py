@@ -93,7 +93,7 @@ class BridgeAuthorizationTests(unittest.TestCase):
     def test_discovery_lists_tools_while_forage_is_offline(self):
         with patch.object(bridge.http.client, "HTTPConnection", side_effect=AssertionError("HTTP request")):
             tools = bridge.dispatch({"method": "tools/list"})["tools"]
-        self.assertEqual(len(tools), 18)
+        self.assertEqual(len(tools), 20)
         self.assertEqual({tool["name"] for tool in tools}, {
             "list_decks", "get_deck", "search_collection", "card_availability", "propose_swap",
             "preview_collection_import", "apply_collection_import", "create_deck_version",
@@ -101,4 +101,5 @@ class BridgeAuthorizationTests(unittest.TestCase):
             "install_update", "restart_forage",
             "preview_collection_change", "apply_collection_change",
             "preview_deck_delete", "apply_deck_delete",
+            "preview_considering_add", "apply_considering_add",
         })
