@@ -106,10 +106,12 @@ TOKEN=secrets.token_urlsafe(32)
 MCP_TOKEN=secrets.token_urlsafe(32)
 MCP_TOKEN_PATHS=frozenset(('/api/mcp-updates','/api/mcp-deck-swap',
                            '/api/mcp-collection-import','/api/mcp-collection-change',
-                           '/api/save-deck-version','/api/mcp-deck-delete'))
+                           '/api/save-deck-version','/api/mcp-deck-delete',
+                           '/api/mcp-considering-add'))
 LOCK=threading.RLock(); API_LOCK=threading.Lock(); LAST_CALL=0
 COLLECTION_PREVIEW_KEY=secrets.token_bytes(32)
 DECK_DELETE_PREVIEW_KEY=secrets.token_bytes(32)
+CONSIDERING_PREVIEW_KEY=secrets.token_bytes(32)
 
 
 def collection_change(state, payload):
@@ -359,6 +361,57 @@ def mcp_deck_delete(state, payload):
         raise ValueError('Deck deletion verification failed. The backup was retained.')
     return {**summary, 'status': 'applied', 'saved': True,
             'verified': True, 'backup_created': True}
+
+
+
+def mcp_considering_add(state, payload, card):
+    # Under LOCK. Considering is a wishlist, not a mainboard or ownership edit.
+    deck = deck_of(state, payload['deck_id'])
+    name = card['name']
+    action = payload['action']
+    expected = payload.get('expected_preview_token')
+    if action == 'apply' and (payload.get('confirm') is not True or
+            not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected)):
+        raise ValueError('Explicit approval and a fresh preview token are required.')
+    summary = {'ok': True, 'deck_id': deck['id'], 'deck_name': deck['name'],
+               'card_name': name, 'board': 'considering'}
+    existing = [c for c in deck['cards'] if key(c['name']) == key(name)]
+    if any(c['zone'] == 'maybe' for c in existing):
+        return {**summary, 'status': 'already_considering', 'saved': False}
+    if existing:
+        raise ValueError('This card is already on another board in this deck.')
+    data = json.dumps([deck['id'], deck['name'], deck['cards'], name, card],
+                      sort_keys=True, separators=(',', ':')).encode()
+    token = hmac.new(CONSIDERING_PREVIEW_KEY, data, hashlib.sha256).hexdigest()
+    if action == 'preview':
+        return {**summary, 'status': 'preview', 'saved': False, 'preview_token': token}
+    if not hmac.compare_digest(expected, token):
+        raise ValueError('Deck or card changed. Preview again.')
+
+    before = copy.deepcopy(deck['cards'])
+    new = copy.deepcopy(card)
+    new.update(id=uid(), qty=1, zone='maybe')
+    categorize_board_card(state, deck, new)
+    backups = DATA / 'mcp-backups'
+    backups.mkdir(parents=True, exist_ok=True)
+    destination = backups / ('before-considering-add-' + secrets.token_hex(12) + '.sqlite3')
+    try:
+        with db() as source, closing(sqlite3.connect(destination)) as backup:
+            source.backup(backup)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    deck['cards'].append(new)
+    deck['history'].append({'id': uid(), 'type': 'card',
+                            'summary': 'Add to Considering: ' + name, 'before': before})
+    write_state(state)
+    saved = read_state(include_undo=False)
+    if (saved['collection'] != state['collection'] or saved['active'] != state['active'] or
+            [(d['id'], d['cards']) for d in saved['decks']] !=
+            [(d['id'], d['cards']) for d in state['decks']]):
+        raise ValueError('Considering addition verification failed. The backup was retained.')
+    return {**summary, 'status': 'applied', 'saved': True, 'verified': True,
+            'backup_created': True}
 
 
 def restore_deck(state,ident):
@@ -1081,6 +1134,23 @@ class Handler(BaseHTTPRequestHandler):
                 if payload.get('resolve') is True:
                     snapshot=read_state(include_undo=False);target=deck_of(snapshot,payload.get('deck',snapshot['active']))
                     category_resolved,category_fetch_failed=category_metadata(snapshot,target,requested_zone)
+            considering_card = None
+            if path == '/api/mcp-considering-add':
+                if not mcp_ok:
+                    return self.send_json({'error':'Private MCP authorization required.'},403)
+                if payload.get('action') not in ('preview', 'apply'):
+                    raise ValueError('Expected preview or apply.')
+                name, ident = payload.get('card_name'), payload.get('deck_id')
+                if not isinstance(ident, str) or not ident.strip() or len(ident) > 180:
+                    raise ValueError('An explicit deck ID is required.')
+                if not isinstance(name, str) or not name.strip() or len(name) > 180:
+                    raise ValueError('Provide an exact card name.')
+                if payload['action'] == 'apply' and payload.get('confirm') is not True:
+                    raise ValueError('Explicit approval is required.')
+                # Card lookup can use the network; keep it outside the workspace lock.
+                considering_card = lookup(name)
+                if key(considering_card['name']) != key(name.strip()):
+                    raise ValueError('Card resolution did not match the requested name.')
             mcp_swap_card=None
             if path=='/api/mcp-deck-swap':
                 if payload.get('action') not in ('preview','apply'):
@@ -1102,6 +1172,8 @@ class Handler(BaseHTTPRequestHandler):
                     if path == '/api/mcp-collection-change' and not mcp_ok:
                         return self.send_json({'error':'Private MCP authorization required.'},403)
                     return self.send_json(collection_change(state, payload))
+                if path == '/api/mcp-considering-add':
+                    return self.send_json(mcp_considering_add(state, payload, considering_card))
                 if path=='/api/mcp-deck-delete':
                     if not mcp_ok:
                         return self.send_json({'error':'Private MCP authorization required.'},403)

@@ -301,6 +301,32 @@ def apply_deck_delete(args, state):
         'expected_preview_token': expected, 'confirm': True})
 
 
+
+def considering_args(args):
+    deck_id, card_name = args.get('deck_id'), args.get('card_name')
+    if not isinstance(deck_id, str) or not deck_id.strip() or len(deck_id) > 180:
+        raise ValueError('An explicit deck ID is required. Use list_decks first.')
+    if not isinstance(card_name, str) or not card_name.strip() or len(card_name) > 180:
+        raise ValueError('Provide an exact card name.')
+    return {'deck_id': deck_id, 'card_name': card_name.strip()}
+
+
+def preview_considering_add(args, state):
+    return local_mutation('/api/mcp-considering-add',
+                          {'action': 'preview', **considering_args(args)})
+
+
+def apply_considering_add(args, state):
+    if args.get('confirm') is not True:
+        raise ValueError('Explicit approval is required to add the previewed card.')
+    expected = args.get('expected_preview_token')
+    if not isinstance(expected, str) or not re.fullmatch(r'[0-9a-f]{64}', expected):
+        raise ValueError('Use the exact token from a fresh preview.')
+    return local_mutation('/api/mcp-considering-add',
+                          {'action': 'apply', **considering_args(args),
+                           'expected_preview_token': expected, 'confirm': True})
+
+
 def check_updates(args, state):
     """Read remote release state without installing anything."""
     return local_mutation("/api/mcp-updates", {"action": "check"})
@@ -490,10 +516,24 @@ TOOLS.extend([
          'required': ['deck_id', 'confirmed_name', 'expected_preview_token', 'confirm'],
          'additionalProperties': False}},
 ])
+considering_fields = {'deck_id': {'type': 'string'}, 'card_name': {'type': 'string'}}
+TOOLS.extend([
+    {'name': 'preview_considering_add',
+     'description': 'Preview adding one exact card to one deck’s Considering board. Does not modify its mainboard or the owned collection.',
+     'inputSchema': {'type': 'object', 'properties': considering_fields,
+                     'required': ['deck_id', 'card_name'], 'additionalProperties': False}},
+    {'name': 'apply_considering_add',
+     'description': 'WRITE: Add the approved card to the specified Considering board only. Requires a fresh preview token and explicit approval. No duplicate is added on retry.',
+     'inputSchema': {'type': 'object', 'properties': {
+         **considering_fields, 'expected_preview_token': {'type': 'string'},
+         'confirm': {'type': 'boolean', 'description': 'True only with explicit approval for this card and deck.'}},
+         'required': ['deck_id', 'card_name', 'expected_preview_token', 'confirm'],
+         'additionalProperties': False}},
+])
 for item in TOOLS:
     item["annotations"] = {"readOnlyHint": item["name"] not in (
         "apply_collection_import", "apply_collection_change", "create_deck_version", "apply_deck_swap",
-        "install_update", "restart_forage", "apply_deck_delete"),
+        "install_update", "restart_forage", "apply_deck_delete", "apply_considering_add"),
         "destructiveHint": item["name"] in ("apply_collection_import", "apply_collection_change", "apply_deck_delete"),
         "openWorldHint": False}
 
@@ -507,6 +547,8 @@ HANDLERS = {
     "apply_deck_swap": apply_deck_swap,
     "preview_deck_delete": preview_deck_delete,
     "apply_deck_delete": apply_deck_delete,
+    "preview_considering_add": preview_considering_add,
+    "apply_considering_add": apply_considering_add,
     "check_updates": check_updates,
     "update_status": update_status,
     "install_update": install_update,
