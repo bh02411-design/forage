@@ -12,6 +12,7 @@ MAX_PACKAGE=20*1024*1024
 
 # Release notes stay in an existing updater file so older installers accept the package.
 CHANGELOG={
+ '0.2.53':['Add a private ChatGPT command to put a card on a deck’s Considering board without touching its mainboard or collection.','Preview and confirm the exact card and deck before saving; retries do not add duplicates.','The separately deployed MCP bridge must be refreshed. Matching bridge: https://github.com/bh02411-design/forage/blob/v0.2.53/mcp_bridge.py'],
  '0.2.52':['Add private ChatGPT deck-deletion preview and confirmed apply tools.','Keep deleted decks recoverable from Manage decks, preserve collection counts, and create a local backup before saving.','Refresh the separately deployed MCP bridge after updating Forage.'],
  '0.2.51':['Keep large Undo snapshots separate from ordinary workspace reads and writes when enabled.','Preserve complete Undo history in native backups and restores.','Check release compatibility before updating workspaces that use separate Undo history.'],
  '0.2.50':['Refresh the dark theme with a warmer evergreen palette and stronger contrast.','Increase type sizes across decks, collections, and dialogs, and improve control wrapping on narrow screens.'],

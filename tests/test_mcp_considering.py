@@ -35,7 +35,9 @@ class ConsideringTests(unittest.TestCase):
         state['collection'] = [core.make_entry('Greater Good', 1)]
         server.write_state(state)
         fixture_card = core.make_entry('Runadi, Behemoth Caller', 1)
-        self.lookup = self.enterContext(patch.object(server, 'lookup', return_value=fixture_card))
+        lookup_patch = patch.object(server, 'lookup', return_value=fixture_card)
+        self.lookup = lookup_patch.start()
+        self.addCleanup(lookup_patch.stop)
         http = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         threading.Thread(target=http.serve_forever, daemon=True).start()
         self.port = http.server_port
